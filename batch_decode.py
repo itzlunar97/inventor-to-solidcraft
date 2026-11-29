@@ -18,6 +18,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from tool_paths import freecadcmd
 FREECADCMD = freecadcmd()
+HAVE_FREECAD = os.path.isfile(FREECADCMD) or bool(shutil.which(FREECADCMD))
+# 'python': the vendored InventorLoader readers on this Python (freecad_shim.py), no FreeCAD;
+# 'freecad': the same readers under FreeCAD's console, which can also write the exact solid
+# as STEP through InventorLoader's Acis2Step. Set by --engine (auto = freecad when installed).
+ENGINE = 'python'
 VERSION_RE = re.compile(r'^(?P<base>.+?)\.(?P<ver>\d{4})(?:_\d+)?\.(?P<ext>ipt|iam)$', re.I)
 
 
@@ -64,11 +69,12 @@ def run_one(src, rel, work, timeout, job_id):
     dst = os.path.join(dst_dir, 'part' + os.path.splitext(rel)[1].lower())
     shutil.copyfile(src, dst)
     out = os.path.join(jd, 'out')
-    env = dict(os.environ, FC_IN=dst, FC_OUT=out, QT_QPA_PLATFORM='offscreen',
+    env = dict(os.environ, FC_IN=dst, FC_OUT=out, QT_QPA_PLATFORM='offscreen', IL_TOOL_DIR=HERE,
                FC_HANG_SECS=str(max(30, timeout - 20)))
+    exe = FREECADCMD if ENGINE == 'freecad' else sys.executable
     t0 = time.time()
     try:
-        subprocess.run([FREECADCMD, os.path.join(HERE, 'il_decode.py')], env=env, timeout=timeout,
+        subprocess.run([exe, os.path.join(HERE, 'il_decode.py')], env=env, timeout=timeout,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         pass
@@ -79,7 +85,7 @@ def run_one(src, rel, work, timeout, job_id):
             st = json.load(f)
     return {
         'job': f'{job_id:04d}', 'file': rel, 'source': src, 'stage': st.get('stage', 'no-status'),
-        'error': st.get('error', ''), 'dc_nodes': st.get('dc_nodes', ''),
+        'error': st.get('error', ''), 'engine': st.get('engine', ENGINE), 'dc_nodes': st.get('dc_nodes', ''),
         'step': ';'.join(st.get('step', []) or []), 'step_error': st.get('step_error', ''),
         'seconds': round(time.time() - t0, 1),
     }
@@ -94,7 +100,17 @@ def main():
     ap.add_argument('--only', default=None)
     ap.add_argument('--assemblies', action='store_true', help='decode the live .iam files instead of parts')
     ap.add_argument('--extra', help='decode exactly the files in this CSV (source,file) - e.g. resolve_refs.py output')
+    ap.add_argument('--engine', choices=('auto', 'python', 'freecad'), default='auto',
+                    help='python: no FreeCAD needed (cadmpeg writes the exact solid); freecad: the same '
+                         'readers under FreeCAD, which adds the Acis2Step fallback for the solid '
+                         '(auto: python when cadmpeg is installed, else freecad when that is)')
     a = ap.parse_args()
+    global ENGINE
+    from tool_paths import cadmpeg
+    ENGINE = a.engine if a.engine != 'auto' else ('freecad' if HAVE_FREECAD and not cadmpeg() else 'python')
+    if ENGINE == 'freecad' and not HAVE_FREECAD:
+        sys.exit(f'FreeCAD console not found ({FREECADCMD}); use --engine python or set FREECADCMD')
+    print(f'decoder: {ENGINE}' + ('' if ENGINE == 'freecad' else ' (vendored InventorLoader, no FreeCAD)'))
     root = os.path.abspath(a.root)
     if a.assemblies or a.extra:
         jobs = []

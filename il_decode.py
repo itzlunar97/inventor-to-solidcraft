@@ -1,13 +1,20 @@
-# il_decode.py - headless Inventor decoder built on the InventorLoader add-on's readers (GPL-2.0).
-# Run with FreeCAD's console:  freecadcmd il_decode.py
-#   env FC_IN=<file.ipt>  FC_OUT=<dir>
-# Writes <name>.decode.json (parameters, sketches, features as decoded node trees) and
-# <name>.step (exact ACIS solid via InventorLoader's own Acis2Step writer). No GUI is used.
+# il_decode.py - headless Inventor decoder built on InventorLoader's readers (GPL-2.0), which
+# this repository carries in vendor/InventorLoader.
+# Run with plain Python (FreeCAD not needed):   python il_decode.py
+#      or with FreeCAD's console:               freecadcmd il_decode.py
+#   env FC_IN=<file.ipt>  FC_OUT=<dir>  [IL_HOME=<InventorLoader folder>]
+# Writes <name>.dc.json (parameters, sketches, features as decoded node trees) and, when FreeCAD
+# is present, <name>.step (exact ACIS solid via InventorLoader's own Acis2Step writer).
 import os, sys, json, types, traceback
-import FreeCAD
 
 IN  = os.environ['FC_IN']
 OUT = os.environ['FC_OUT']
+# freecadcmd does not always set __file__ for a script; batch_decode.py passes IL_TOOL_DIR
+HERE = os.environ.get('IL_TOOL_DIR') or os.path.dirname(os.path.abspath(globals().get('__file__', sys.argv[0])))
+sys.path.insert(0, HERE)
+import freecad_shim
+SHIM = freecad_shim.install()
+import FreeCAD
 os.makedirs(OUT, exist_ok=True)
 base = os.path.splitext(os.path.basename(IN))[0]
 status = {'file': IN, 'stage': 'start'}
@@ -38,8 +45,11 @@ for _m in ('FreeCADGui', 'ImportGui'):
         _mod.__getattr__ = lambda n: _NoOp()
         sys.modules[_m] = _mod
 
-mod = os.path.join(FreeCAD.getUserAppDataDir(), 'Mod', 'InventorLoader')
+# the vendored readers by default; IL_HOME can point at another InventorLoader checkout
+mod = os.environ.get('IL_HOME') or os.path.join(HERE, 'vendor', 'InventorLoader')
 sys.path.insert(0, mod)
+status['engine'] = 'python+shim' if SHIM else 'freecad'
+status['inventorloader'] = mod
 
 # Qt aborts the process if a widget (message box, icon) is built without a QApplication:
 # make an invisible one, and turn every message box into a logged no-op.
@@ -64,6 +74,134 @@ try:
         _QM.exec = _QM.exec_
 except Exception as _e:
     status['dialogs'].append(f'qt setup failed: {_e}')
+
+# ------------------------------------------------------------------ exact solid -> STEP routes
+def step_has_faces(path):
+    return os.path.exists(path) and 'ADVANCED_FACE' in open(path, encoding='latin-1').read()
+
+
+def cadmpeg_step(main, lenient=False):
+    """cadmpeg (Apache-2.0) decodes the ACIS solid stored in the file and writes STEP AP214.
+    It checks what it writes and refuses on errors; lenient=True writes anyway."""
+    import subprocess
+    from tool_paths import cadmpeg
+    exe = cadmpeg()
+    if not exe:
+        status.setdefault('step_attempts', []).append('cadmpeg: not installed')
+        return False
+    rep = os.path.join(OUT, f'{base}.cadmpeg.json')
+    cmd = [exe, 'convert', IN, '-o', main, '--report', rep, '--force'] + (['--allow-errors'] if lenient else [])
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                           timeout=int(os.environ.get('CADMPEG_TIMEOUT', '300')))
+        code, msg = p.returncode, (p.stderr or p.stdout or '').strip()
+    except subprocess.TimeoutExpired:
+        code, msg = 124, 'timeout'
+    ok = code == 0 and step_has_faces(main)
+    tag = 'cadmpeg' + ('-lenient' if lenient else '')
+    status.setdefault('step_attempts', []).append(f'{tag}: ' + ('ok' if ok else f'exit {code}: {msg[-200:]}'))
+    if ok:
+        status['step'] = [os.path.basename(main)]
+        status['step_route'] = tag
+        try:
+            with open(rep, encoding='utf-8') as f:
+                r = json.load(f)
+            losses = [l.get('message') or l.get('kind') for l in (r.get('decode_report') or {}).get('losses', [])
+                      if isinstance(l, dict)]
+            if losses:
+                status['cadmpeg_losses'] = losses[:20]
+        except Exception:
+            pass
+    return ok
+
+
+def acis2step(model, main):
+    if SHIM or model is None:
+        return False
+    """InventorLoader's own ACIS -> STEP writer (needs FreeCAD's Part kernel); when it writes no
+    faces, rebuild the body through FreeCAD shapes, sew and export that."""
+    import Acis, Acis2Step, importerSAT, shutil
+    brep = model.getBRep()
+    steps = []
+    for i, asm in enumerate(getattr(brep, 'AcisList', []) or []):
+        Acis.setReader(asm.SAT)
+        acis = Acis.getReader()
+        bodies = importerSAT.resolveNodes(acis)
+        produced = Acis2Step.export(acis.name or base, acis.header, bodies)
+        out = os.path.join(OUT, f'{base}.step' if i == 0 else f'{base}.{i}.step')
+        if produced and os.path.exists(produced):
+            shutil.copyfile(produced, out)
+            steps.append(os.path.basename(out))
+    status['step'] = steps
+    status['step_route'] = 'acis2step'
+    # Acis2Step sometimes writes no faces at all for a large body: rebuild it through
+    # InventorLoader's ACIS reader into FreeCAD shapes instead, sew, and export that
+    has_faces = os.path.exists(main) and 'ADVANCED_FACE' in open(main, encoding='latin-1').read()
+    acis_list = getattr(brep, 'AcisList', []) or []
+    status['step_has_faces'] = has_faces
+    status['acis_blocks'] = len(acis_list)
+    if not has_faces and acis_list:
+        import Part
+        doc = FreeCAD.newDocument('satroute')
+        FreeCAD.setActiveDocument(doc.Name)
+        for asm in acis_list:
+            Acis.setReader(asm.SAT)
+            try:
+                bodies = importerSAT.resolveNodes(Acis.getReader())
+                status['sat_route_bodies'] = len(bodies)
+                for body in bodies:
+                    importerSAT.buildBody(None, body)
+            except Exception as e:
+                status.setdefault('sat_route_errors', []).append(f'{type(e).__name__}: {e}'[:200])
+                status['sat_route_trace'] = traceback.format_exc()[-1200:]
+        status['sat_route_objects'] = len(doc.Objects)
+        shapes = [o.Shape for o in doc.Objects if hasattr(o, 'Shape') and not o.Shape.isNull()]
+        if shapes:
+            comp = Part.makeCompound(shapes)
+            solids = []
+            try:
+                sewn = comp.copy()
+                sewn.sewShape()
+                for sh in sewn.Shells:
+                    if sh.isClosed():
+                        try:
+                            solids.append(Part.Solid(sh))
+                        except Exception:
+                            pass
+            except Exception as e:
+                status.setdefault('sat_route_errors', []).append(f'sew: {e}'[:160])
+            out_shape = Part.makeCompound(solids) if solids else comp
+            out_shape.exportStep(main)
+            status['step'] = [os.path.basename(main)]
+            status['step_route'] = 'freecad-sat' + ('-solid' if solids else '-surfaces')
+            status['sat_route_solids'] = len(solids)
+    return os.path.exists(main) and step_has_faces(main)
+
+
+def write_step(model):
+    """try the routes in order until one writes a STEP with faces. IL_STEP_ROUTES overrides the
+    order (comma separated: cadmpeg, acis2step, cadmpeg-lenient)."""
+    main = os.path.join(OUT, f'{base}.step')
+    routes = [r.strip() for r in os.environ.get('IL_STEP_ROUTES', 'cadmpeg,acis2step,cadmpeg-lenient').split(',') if r.strip()]
+    status['step'] = []
+    try:
+        status['acis_blocks'] = len(getattr(model.getBRep(), 'AcisList', []) or []) if model is not None else None
+    except Exception:
+        status['acis_blocks'] = None
+    for r in routes:
+        if r == 'cadmpeg' and cadmpeg_step(main):
+            return
+        if r == 'cadmpeg-lenient' and cadmpeg_step(main, lenient=True):
+            return
+        if r == 'acis2step':
+            try:
+                if acis2step(model, main):
+                    return
+            except Exception as e:
+                status.setdefault('step_attempts', []).append(f'acis2step: {type(e).__name__}: {e}'[:200])
+    if not status.get('step_route'):
+        status['step_route'] = 'none'
+
 
 try:
     import importerUtils
@@ -285,69 +423,21 @@ try:
         save_status()
 
     # ---------------------------------------------------------------- exact solid -> STEP
-    try:
-        import Acis, Acis2Step, importerSAT, shutil
-        brep = model.getBRep()
-        steps = []
-        for i, asm in enumerate(getattr(brep, 'AcisList', []) or []):
-            Acis.setReader(asm.SAT)
-            acis = Acis.getReader()
-            bodies = importerSAT.resolveNodes(acis)
-            produced = Acis2Step.export(acis.name or base, acis.header, bodies)
-            out = os.path.join(OUT, f'{base}.step' if i == 0 else f'{base}.{i}.step')
-            if produced and os.path.exists(produced):
-                shutil.copyfile(produced, out)
-                steps.append(os.path.basename(out))
-        status['step'] = steps
-        status['step_route'] = 'acis2step'
-        # Acis2Step sometimes writes no faces at all for a large body: rebuild it through
-        # InventorLoader's ACIS reader into FreeCAD shapes instead, sew, and export that
-        main = os.path.join(OUT, f'{base}.step')
-        has_faces = os.path.exists(main) and 'ADVANCED_FACE' in open(main, encoding='latin-1').read()
-        acis_list = getattr(brep, 'AcisList', []) or []
-        status['step_has_faces'] = has_faces
-        status['acis_blocks'] = len(acis_list)
-        if not has_faces and acis_list:
-            import Part
-            doc = FreeCAD.newDocument('satroute')
-            FreeCAD.setActiveDocument(doc.Name)
-            for asm in acis_list:
-                Acis.setReader(asm.SAT)
-                try:
-                    bodies = importerSAT.resolveNodes(Acis.getReader())
-                    status['sat_route_bodies'] = len(bodies)
-                    for body in bodies:
-                        importerSAT.buildBody(None, body)
-                except Exception as e:
-                    status.setdefault('sat_route_errors', []).append(f'{type(e).__name__}: {e}'[:200])
-                    status['sat_route_trace'] = traceback.format_exc()[-1200:]
-            status['sat_route_objects'] = len(doc.Objects)
-            shapes = [o.Shape for o in doc.Objects if hasattr(o, 'Shape') and not o.Shape.isNull()]
-            if shapes:
-                comp = Part.makeCompound(shapes)
-                solids = []
-                try:
-                    sewn = comp.copy()
-                    sewn.sewShape()
-                    for sh in sewn.Shells:
-                        if sh.isClosed():
-                            try:
-                                solids.append(Part.Solid(sh))
-                            except Exception:
-                                pass
-                except Exception as e:
-                    status.setdefault('sat_route_errors', []).append(f'sew: {e}'[:160])
-                out_shape = Part.makeCompound(solids) if solids else comp
-                out_shape.exportStep(main)
-                status['step'] = [os.path.basename(main)]
-                status['step_route'] = 'freecad-sat' + ('-solid' if solids else '-surfaces')
-                status['sat_route_solids'] = len(solids)
-    except Exception as e:
-        status['step_error'] = f'{type(e).__name__}: {e}'
-        status['step_trace'] = traceback.format_exc()[-1500:]
+    model_for_step = model
     status['stage'] = 'done'
 except Exception as e:
     status['error'] = f'{type(e).__name__}: {e}'
     status['trace'] = traceback.format_exc()[-2500:]
+    model_for_step = None
+
+# the exact solid does not depend on InventorLoader's read: cadmpeg decodes it from the file
+# itself, so a part InventorLoader cannot read still gets its geometry
+try:
+    write_step(model_for_step)
+except Exception as e:
+    status['step_error'] = f'{type(e).__name__}: {e}'
+    status['step_trace'] = traceback.format_exc()[-1500:]
+if SHIM and freecad_shim.LOG['errors']:
+    status['reader_errors'] = freecad_shim.LOG['errors'][:40]
 save_status()
 print('RESULT', base, status['stage'], status.get('error', ''))

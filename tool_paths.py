@@ -24,6 +24,22 @@ def freecadcmd():
                   ['/usr/bin/freecadcmd', '/Applications/FreeCAD.app/Contents/Resources/bin/freecadcmd']) or 'freecadcmd'
 
 
+def cadmpeg():
+    """cadmpeg (github.com/cadmpeg/cadmpeg): $CADMPEG, PATH, or the usual install folders.
+    None when it is not installed."""
+    env = os.environ.get('CADMPEG')
+    if env:
+        return env
+    on_path = shutil.which('cadmpeg')
+    if on_path:
+        return on_path
+    home = os.path.expanduser('~')
+    return _first([os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'cadmpeg', 'cadmpeg.exe'),
+                   os.path.join(home, '.cargo', 'bin', 'cadmpeg.exe'),
+                   os.path.join(home, '.cargo', 'bin', 'cadmpeg'),
+                   '/usr/local/bin/cadmpeg', '/opt/homebrew/bin/cadmpeg'])
+
+
 def solidcraft_cli():
     """SolidCraft command-line tool: $SOLIDCRAFT_CLI, PATH, or the usual install folder."""
     env = os.environ.get('SOLIDCRAFT_CLI')

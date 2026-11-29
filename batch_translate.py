@@ -38,7 +38,7 @@ def stl_for(part_base):
     return STL_INDEX[starts[0]] if len(starts) == 1 else None
 
 
-def one(row, work, dest_root, scripts):
+def one(row, work, dest_root, scripts, fallback='solid'):
     rel = row['file']
     base = os.path.splitext(rel)[0]
     out_dir = os.path.join(work, 'j', row['job'], 'out')
@@ -49,11 +49,13 @@ def one(row, work, dest_root, scripts):
         shutil.copyfile(step, os.path.join(dest_root, base + '.step'))
     try:
         rep = sc_translate.translate(out_dir, dest, os.path.basename(base), scripts,
-                                     stl_hint=stl_for(os.path.basename(base)))
+                                     stl_hint=stl_for(os.path.basename(base)), fallback=fallback)
     except Exception as e:
         rep = {'result': 'failed', 'why_not_native': f'{type(e).__name__}: {e}'}
     return {
         'file': rel, 'result': rep.get('result'), 'why_not_native': rep.get('why_not_native', ''),
+        'stopped_at': (lambda s: f"{s['feature']} ({s['type']})" if s else '')(rep.get('stopped_at')),
+        'not_rebuilt': '; '.join(rep.get('not_rebuilt', [])),
         'parameters': rep.get('parameters', ''), 'sketches': rep.get('sketches', ''),
         'features': '; '.join(rep.get('features', [])),
         'notes': ' | '.join(rep.get('notes', []))[:500],
@@ -68,6 +70,9 @@ def main():
     ap.add_argument('dest')
     ap.add_argument('--jobs', type=int, default=4)
     ap.add_argument('--only')
+    ap.add_argument('--fallback', choices=sc_translate.FALLBACKS, default='solid',
+                    help='when a feature tree cannot be rebuilt completely: solid = exact solid + parameters + '
+                         'sketches; partial = native features up to the first one that cannot be rebuilt')
     ap.add_argument('--project', help='Inventor project root: its STL files are used for parts whose '
                                       'Inventor file stores no solid')
     a = ap.parse_args()
@@ -85,7 +90,7 @@ def main():
     os.makedirs(a.dest, exist_ok=True)
     out = []
     with ThreadPoolExecutor(max_workers=a.jobs) as ex:
-        futs = [ex.submit(one, r, a.work, a.dest, scripts) for r in rows]
+        futs = [ex.submit(one, r, a.work, a.dest, scripts, a.fallback) for r in rows]
         for i, fu in enumerate(as_completed(futs), 1):
             r = fu.result()
             out.append(r)

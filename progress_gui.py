@@ -2,11 +2,15 @@
 """
 progress_gui.py - Inventor to SolidCraft: loading-bar window for the conversion.
 
+Start it with no arguments for the setup screen (folders, and what a part gets when its
+feature tree cannot be fully rebuilt), then the progress view:
+    pythonw progress_gui.py
+
 Watch a run that is already going (follows its log):
     pythonw progress_gui.py --watch <log file>
 
 Run the whole pipeline with a bar per stage:
-    pythonw progress_gui.py --run --project <Inventor project> --work <work dir> --export <export dir>
+    pythonw progress_gui.py --run --project <Inventor project> --work <work dir> --export <export dir> [--fallback solid|partial]
       stages: decode parts -> decode assemblies -> translate parts -> build assemblies
 
 The batch scripts print "[i/N] result  file" lines (and "ok/ERR ... assembly" for assemblies);
@@ -21,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LINE = re.compile(r'^\[(\d+)/(\d+)\]\s+(.*?)\s{2,}(\S.*?)(?:\s{2,}(.*))?$')
 COUNT = re.compile(r'^(\d+) (?:parts|Inventor files)? ?to decode|^(\d+) parts to decode')
 KNOWN_RESULTS = sorted([
+    'native (differs from exact solid)', 'partial-native (no features)', 'partial-native',
     'native', 'step+sketches (unverified)', 'step+sketches', 'sewn-solid+sketches',
     'mesh+sketches (surfaces only in Inventor file)',
     'project-STL+sketches (no solid stored in Inventor file)',
@@ -29,6 +34,7 @@ KNOWN_RESULTS = sorted([
     'failed', 'done', 'imported', 'no-status'], key=len, reverse=True)
 RESULT_GROUPS = [
     ('native', 'Native (editable features)', '#2e7d32'),
+    ('partial', 'Partial native tree', '#00bcd4'),
     ('step', 'Exact solid + sketches', '#1565c0'),
     ('mesh', 'Mesh / STL + sketches', '#6a1b9a'),
     ('parameters', 'Parameters + sketches only', '#ef6c00'),
@@ -38,6 +44,8 @@ RESULT_GROUPS = [
 
 def group_of(result):
     r = (result or '').lower()
+    if r.startswith('partial'):
+        return 'partial'
     if r.startswith('native'):
         return 'native'
     if r.startswith(('step', 'sewn')):
@@ -55,7 +63,7 @@ def group_of(result):
 BG, PANEL = '#050805', '#0b120b'
 GREEN, DIM, DARK = '#39ff6a', '#1f9e45', '#0f3d1c'
 AMBER, RED = '#ffb000', '#ff4f4f'
-GROUP_COLORS = {'native': GREEN, 'step': '#7dffb0', 'mesh': AMBER, 'parameters': '#c8ff3d', 'failed': RED}
+GROUP_COLORS = {'native': GREEN, 'partial': '#3df2ff', 'step': '#7dffb0', 'mesh': AMBER, 'parameters': '#c8ff3d', 'failed': RED}
 
 
 def mono(size, bold=False):
@@ -384,6 +392,131 @@ class App:
         self.root.after(150, self.pump)
 
 
+# ---------------------------------------------------------------------- setup screen
+SETTINGS = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'inventor-to-solidcraft', 'settings.json')
+FALLBACK_CHOICES = [
+    ('solid', 'EXACT SOLID + PARAMETERS + SKETCHES',
+     'The shape is always right. Parts whose feature tree cannot be fully rebuilt\n'
+     'get Inventor\'s exact solid, with every parameter and sketch beside it.'),
+    ('partial', 'PARTIAL NATIVE FEATURE TREE',
+     'Everything stays editable. Features are rebuilt in order and the tree stops at\n'
+     'the first one that cannot be rebuilt; the report names it and the rest.'),
+]
+
+
+def load_settings():
+    try:
+        import json
+        with open(SETTINGS, encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_settings(d):
+    try:
+        import json
+        os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+        with open(SETTINGS, 'w', encoding='utf-8') as f:
+            json.dump(d, f, indent=1)
+    except Exception:
+        pass
+
+
+class Setup:
+    """first screen: pick the folders and what happens to parts that cannot be fully rebuilt."""
+
+    def __init__(self, root, on_start, initial):
+        from tkinter import filedialog
+        self.root, self.on_start, self.filedialog = root, on_start, filedialog
+        root.title('Inventor to SolidCraft')
+        root.geometry('860x740')
+        root.minsize(680, 560)
+        root.configure(bg=BG)
+        F = mono(10)
+        self.frame = frame = tk.Frame(root, bg=BG, highlightthickness=2, highlightbackground=DIM)
+        frame.pack(fill='both', expand=True, padx=10, pady=10)
+        lab = lambda parent, text, fg=GREEN, font=F, **kw: tk.Label(
+            parent, text=text, fg=fg, bg=kw.pop('bg', BG), font=font, anchor='w', justify='left', **kw)
+        tk.Label(frame, text=''.join(App.BANNER), fg=GREEN, bg=BG, font=mono(9), justify='left').pack(anchor='w', padx=12, pady=(10, 0))
+        lab(frame, 'INVENTOR TO SOLIDCRAFT  ::  JOB SETUP', fg=DIM).pack(anchor='w', padx=12)
+        lab(frame, '═' * 92, fg=DIM).pack(anchor='w', padx=12)
+
+        self.vars = {}
+        rows = [('project', 'INVENTOR PROJECT FOLDER', 'the folder with your .ipt / .iam files (never modified)'),
+                ('export', 'SOLIDCRAFT EXPORT FOLDER', 'where the .sc designs and reports are written'),
+                ('work', 'WORK FOLDER', 'decoded data and scratch files (can be deleted afterwards)')]
+        default_work = os.path.join(os.environ.get('TEMP') or os.path.expanduser('~'), 'inventor-to-solidcraft-work')
+        for key, title, hint in rows:
+            box = tk.Frame(frame, bg=BG)
+            box.pack(fill='x', padx=12, pady=(10, 0))
+            lab(box, f'> {title}', font=mono(11, True)).pack(anchor='w')
+            lab(box, f'  {hint}', fg=DIM, font=mono(9)).pack(anchor='w')
+            line = tk.Frame(box, bg=BG)
+            line.pack(fill='x', pady=(2, 0))
+            v = tk.StringVar(value=initial.get(key) or (default_work if key == 'work' else ''))
+            self.vars[key] = v
+            tk.Entry(line, textvariable=v, font=F, bg=PANEL, fg=GREEN, insertbackground=GREEN, relief='flat',
+                     highlightthickness=1, highlightbackground=DIM, highlightcolor=GREEN).pack(side='left', fill='x', expand=True, ipady=3)
+            self.button(line, 'BROWSE', lambda v=v, t=title: self.browse(v, t)).pack(side='left', padx=(6, 0))
+
+        lab(frame, '> WHEN A PART\'S FEATURE TREE CANNOT BE FULLY REBUILT', font=mono(11, True)).pack(anchor='w', padx=12, pady=(16, 2))
+        self.fallback = tk.StringVar(value=initial.get('fallback') if initial.get('fallback') in dict(
+            (c[0], 1) for c in FALLBACK_CHOICES) else 'solid')
+        for key, title, desc in FALLBACK_CHOICES:
+            opt = tk.Frame(frame, bg=PANEL, highlightthickness=1, highlightbackground=DARK)
+            opt.pack(fill='x', padx=12, pady=3)
+            tk.Radiobutton(opt, text=title, value=key, variable=self.fallback, font=mono(10, True), fg=GREEN, bg=PANEL,
+                           selectcolor=BG, activebackground=PANEL, activeforeground=GREEN, anchor='w',
+                           highlightthickness=0).pack(anchor='w', padx=6, pady=(4, 0))
+            lab(opt, desc, fg=DIM, bg=PANEL, font=mono(9)).pack(anchor='w', padx=30, pady=(0, 6))
+
+        bottom = tk.Frame(frame, bg=BG)
+        bottom.pack(fill='x', padx=12, pady=(16, 10), side='bottom')
+        self.msg = tk.StringVar(value='')
+        tk.Label(bottom, textvariable=self.msg, fg=RED, bg=BG, font=mono(10, True), anchor='w').pack(side='left', fill='x', expand=True)
+        self.button(bottom, '  START CONVERSION  ', self.start, big=True).pack(side='right')
+        self.music = tk.BooleanVar(value=initial.get('music', True))
+        tk.Checkbutton(bottom, text='♪ MUSIC', variable=self.music, font=mono(9, True), fg=DIM, bg=BG, selectcolor=BG,
+                       activebackground=BG, activeforeground=GREEN, highlightthickness=0).pack(side='right', padx=12)
+
+    def button(self, parent, text, cmd, big=False):
+        b = tk.Label(parent, text=text, font=mono(12 if big else 9, True), fg=BG, bg=GREEN, cursor='hand2',
+                     padx=10, pady=6 if big else 3)
+        b.bind('<Button-1>', lambda e: cmd())
+        b.bind('<Enter>', lambda e: b.config(bg=AMBER))
+        b.bind('<Leave>', lambda e: b.config(bg=GREEN))
+        return b
+
+    def browse(self, var, title):
+        d = self.filedialog.askdirectory(title=title.title(), initialdir=var.get() or os.path.expanduser('~'))
+        if d:
+            var.set(os.path.normpath(d))
+
+    def start(self):
+        s = {k: v.get().strip() for k, v in self.vars.items()}
+        if not os.path.isdir(s['project']):
+            self.msg.set('! PICK THE INVENTOR PROJECT FOLDER')
+            return
+        if not s['export']:
+            self.msg.set('! PICK AN EXPORT FOLDER')
+            return
+        if not s['work']:
+            self.msg.set('! PICK A WORK FOLDER')
+            return
+        here = os.path.normcase(os.path.abspath(s['project']))
+        for k in ('export', 'work'):
+            p = os.path.normcase(os.path.abspath(s[k]))
+            if p == here or p.startswith(here + os.sep):
+                self.msg.set(f'! THE {k.upper()} FOLDER MUST BE OUTSIDE THE PROJECT')
+                return
+        s['fallback'] = self.fallback.get()
+        s['music'] = bool(self.music.get())
+        save_settings(s)
+        self.frame.destroy()
+        self.on_start(s)
+
+
 # ---------------------------------------------------------------------- sources
 def follow(path, q, stop):
     """tail -f: replay the log so far, then follow new lines."""
@@ -406,7 +539,7 @@ def run_pipeline(a, q):
         ('Decoding Inventor assemblies', [py, '-u', os.path.join(HERE, 'batch_decode.py'), project,
                                           os.path.join(a.work, 'asm'), '--assemblies']),
         ('Translating parts to SolidCraft', [py, '-u', os.path.join(HERE, 'batch_translate.py'), a.work, a.export,
-                                             '--project', project]),
+                                             '--project', project, '--fallback', a.fallback]),
         ('Building SolidCraft assemblies', [py, '-u', os.path.join(HERE, 'sc_assembly.py'),
                                             os.path.join(a.work, 'asm'), a.export]),
     ]
@@ -461,24 +594,53 @@ def main():
     ap.add_argument('--title', default='Inventor to SolidCraft')
     ap.add_argument('--no-music', action='store_true', help='start with the 8-bit soundtrack off')
     ap.add_argument('--demo', action='store_true', help='simulate a conversion to show the interface')
+    ap.add_argument('--fallback', choices=[c[0] for c in FALLBACK_CHOICES], default='solid',
+                    help='with --run: what a part gets when its feature tree cannot be fully rebuilt')
     a = ap.parse_args()
     root = tk.Tk()
     try:
         ttk.Style().theme_use('vista')
     except tk.TclError:
         pass
-    app = App(root, a.title)
     stop = threading.Event()
-    if a.watch:
-        app.set_stage('Translating parts to SolidCraft', 1, 1)
-        threading.Thread(target=follow, args=(a.watch, app.q, stop), daemon=True).start()
-    elif a.run:
-        threading.Thread(target=run_pipeline, args=(a, app.q), daemon=True).start()
-    elif a.demo:
-        threading.Thread(target=demo, args=(app.q, stop), daemon=True).start()
-    if not a.no_music:
-        root.after(300, lambda: app.toggle_music(True))
-    root.protocol('WM_DELETE_WINDOW', lambda: (stop.set(), app.close(), root.destroy()))
+    holder = {}
+
+    def launch(music):
+        app = holder['app'] = App(root, a.title)
+        if music:
+            root.after(300, lambda: app.toggle_music(True))
+        return app
+
+    def close():
+        stop.set()
+        if 'app' in holder:
+            holder['app'].close()
+        root.destroy()
+
+    if a.run or a.watch or a.demo:
+        app = launch(not a.no_music)
+        if a.watch:
+            app.set_stage('Translating parts to SolidCraft', 1, 1)
+            threading.Thread(target=follow, args=(a.watch, app.q, stop), daemon=True).start()
+        elif a.run:
+            threading.Thread(target=run_pipeline, args=(a, app.q), daemon=True).start()
+        else:
+            threading.Thread(target=demo, args=(app.q, stop), daemon=True).start()
+    else:
+        # no job on the command line: show the setup screen, then run what it chose
+        initial = load_settings()
+        if a.no_music:
+            initial['music'] = False
+
+        def start(s):
+            job = argparse.Namespace(project=s['project'], work=s['work'], export=s['export'], fallback=s['fallback'])
+            app = launch(s.get('music', True))
+            app.write(f"PROJECT  {s['project']}")
+            app.write(f"EXPORT   {s['export']}")
+            app.write(f"FALLBACK {dict((c[0], c[1]) for c in FALLBACK_CHOICES)[s['fallback']]}")
+            threading.Thread(target=run_pipeline, args=(job, app.q), daemon=True).start()
+        Setup(root, start, initial)
+    root.protocol('WM_DELETE_WINDOW', close)
     root.mainloop()
 
 
